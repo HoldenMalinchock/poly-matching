@@ -24,7 +24,7 @@ const MIN_TRADE = 5;                     // Polymarket order minimum
 const FEE_PCT = 0.02;                    // assumed taker fee
 const MIN_NET_EDGE_BPS = 30;             // 0.30% net edge floor
 const MIN_PRICE = 0.97;                  // only consider markets at ≥0.97 on one side
-const MIN_VOL_1WK = 1000;                // $1k weekly volume for liquidity
+const MIN_VOL_1WK = 25000;               // $25k weekly volume — ensures book depth so $40 fills ≈ midpoint
 const MAX_DAYS_TO_END = 30;              // ≤30 days to resolution
 const TOP_N_PER_RUN = 5;                 // max new positions opened per cron tick
 const EVENTS_TO_SCAN = 500;
@@ -89,9 +89,9 @@ interface EventRaw {
 // ============ KV helpers ============
 const kv = await Deno.openKv();
 
-async function getNum(key: Deno.KvKey, fallback: number): Promise<number> {
-  const v = await kv.get<number>(key);
-  return v.value ?? fallback;
+async function getNumberFromKv(key: Deno.KvKey, fallback: number): Promise<number> {
+  const entry = await kv.get<number>(key);
+  return entry.value ?? fallback;
 }
 
 async function log(type: string, message: string, meta?: unknown): Promise<void> {
@@ -105,26 +105,26 @@ async function log(type: string, message: string, meta?: unknown): Promise<void>
 }
 
 async function getOpenPositions(): Promise<Position[]> {
-  const out: Position[] = [];
+  const positions: Position[] = [];
   for await (const entry of kv.list<Position>({ prefix: ["positions"] })) {
-    out.push(entry.value);
+    positions.push(entry.value);
   }
-  return out;
+  return positions;
 }
 
 async function getStats() {
-  const [trades, wins, losses, pnl] = await Promise.all([
-    getNum(["stats", "totalTrades"], 0),
-    getNum(["stats", "wins"], 0),
-    getNum(["stats", "losses"], 0),
-    getNum(["stats", "totalPnl"], 0),
+  const [totalTrades, wins, losses, totalPnl] = await Promise.all([
+    getNumberFromKv(["stats", "totalTrades"], 0),
+    getNumberFromKv(["stats", "wins"], 0),
+    getNumberFromKv(["stats", "losses"], 0),
+    getNumberFromKv(["stats", "totalPnl"], 0),
   ]);
-  return { totalTrades: trades, wins, losses, totalPnl: pnl };
+  return { totalTrades, wins, losses, totalPnl };
 }
 
 async function ensureInitialized(): Promise<void> {
-  const bal = await kv.get<number>(["account", "balance"]);
-  if (bal.value !== null) return;
+  const existingBalance = await kv.get<number>(["account", "balance"]);
+  if (existingBalance.value !== null) return;
   await kv.atomic()
     .set(["account", "balance"], STARTING_BANKROLL)
     .set(["account", "starting"], STARTING_BANKROLL)
@@ -140,66 +140,69 @@ async function ensureInitialized(): Promise<void> {
 // Atomic balance adjustment with retry on conflict
 async function adjustBalance(delta: number, reason: string): Promise<number> {
   for (let attempt = 0; attempt < 5; attempt++) {
-    const cur = await kv.get<number>(["account", "balance"]);
-    const next = (cur.value ?? STARTING_BANKROLL) + delta;
-    const res = await kv.atomic().check(cur).set(["account", "balance"], next).commit();
-    if (res.ok) {
-      await log("balance", `${reason}: ${delta >= 0 ? "+" : ""}$${delta.toFixed(2)} → balance $${next.toFixed(2)}`);
-      return next;
+    const currentEntry = await kv.get<number>(["account", "balance"]);
+    const nextBalance = (currentEntry.value ?? STARTING_BANKROLL) + delta;
+    const commitResult = await kv.atomic()
+      .check(currentEntry)
+      .set(["account", "balance"], nextBalance)
+      .commit();
+    if (commitResult.ok) {
+      await log("balance", `${reason}: ${delta >= 0 ? "+" : ""}$${delta.toFixed(2)} → balance $${nextBalance.toFixed(2)}`);
+      return nextBalance;
     }
   }
   throw new Error("Failed to update balance after retries");
 }
 
 // ============ Polymarket helpers ============
-function safeParse<T>(s: string | undefined): T | null {
-  if (!s) return null;
-  try { return JSON.parse(s) as T; } catch { return null; }
+function safeParse<T>(jsonString: string | undefined): T | null {
+  if (!jsonString) return null;
+  try { return JSON.parse(jsonString) as T; } catch { return null; }
 }
 
 async function fetchActiveEvents(): Promise<EventRaw[]> {
-  const all: EventRaw[] = [];
+  const allEvents: EventRaw[] = [];
   let offset = 0;
-  const limit = 100;
-  while (all.length < EVENTS_TO_SCAN) {
-    const url = `${GAMMA_API}/events?active=true&closed=false&limit=${limit}&offset=${offset}&order=volume24hr&ascending=false`;
-    const res = await fetch(url);
-    if (!res.ok) break;
-    const batch: EventRaw[] = await res.json();
-    if (!Array.isArray(batch) || batch.length === 0) break;
-    all.push(...batch);
-    if (batch.length < limit) break;
-    offset += limit;
-    await new Promise((r) => setTimeout(r, 30));
+  const pageSize = 100;
+  while (allEvents.length < EVENTS_TO_SCAN) {
+    const url = `${GAMMA_API}/events?active=true&closed=false&limit=${pageSize}&offset=${offset}&order=volume24hr&ascending=false`;
+    const response = await fetch(url);
+    if (!response.ok) break;
+    const page: EventRaw[] = await response.json();
+    if (!Array.isArray(page) || page.length === 0) break;
+    allEvents.push(...page);
+    if (page.length < pageSize) break;
+    offset += pageSize;
+    await new Promise((resolve) => setTimeout(resolve, 30));
   }
-  return all;
+  return allEvents;
 }
 
 async function fetchMarketByCondition(conditionId: string): Promise<MarketRaw | null> {
   // The gamma /markets endpoint filters by active/closed state. To find a market
   // regardless of state we query both buckets and prefer the closed one if present
   // (means it's resolved).
-  const [closed, active] = await Promise.all([
-    fetch(`${GAMMA_API}/markets?condition_ids=${conditionId}&closed=true`).then((r) => r.ok ? r.json() : []),
-    fetch(`${GAMMA_API}/markets?condition_ids=${conditionId}&closed=false`).then((r) => r.ok ? r.json() : []),
+  const [closedMarkets, activeMarkets] = await Promise.all([
+    fetch(`${GAMMA_API}/markets?condition_ids=${conditionId}&closed=true`).then((response) => response.ok ? response.json() : []),
+    fetch(`${GAMMA_API}/markets?condition_ids=${conditionId}&closed=false`).then((response) => response.ok ? response.json() : []),
   ]);
-  if (Array.isArray(closed) && closed.length > 0) return closed[0];
-  if (Array.isArray(active) && active.length > 0) return active[0];
+  if (Array.isArray(closedMarkets) && closedMarkets.length > 0) return closedMarkets[0];
+  if (Array.isArray(activeMarkets) && activeMarkets.length > 0) return activeMarkets[0];
   return null;
 }
 
-function evaluateMarket(m: MarketRaw): Opportunity | null {
-  if (!m.acceptingOrders || m.closed) return null;
-  if (!m.endDate) return null;
-  const daysToEnd = (new Date(m.endDate).getTime() - Date.now()) / 86400000;
+function evaluateMarket(market: MarketRaw): Opportunity | null {
+  if (!market.acceptingOrders || market.closed) return null;
+  if (!market.endDate) return null;
+  const daysToEnd = (new Date(market.endDate).getTime() - Date.now()) / 86400000;
   if (daysToEnd <= 0 || daysToEnd > MAX_DAYS_TO_END) return null;
 
-  const vol1wk = m.volume1wkClob ?? m.volume1wk ?? 0;
-  if (vol1wk < MIN_VOL_1WK) return null;
+  const weeklyVolume = market.volume1wkClob ?? market.volume1wk ?? 0;
+  if (weeklyVolume < MIN_VOL_1WK) return null;
 
-  const outcomes = safeParse<string[]>(m.outcomes);
-  const prices = safeParse<string[]>(m.outcomePrices);
-  const tokenIds = safeParse<string[]>(m.clobTokenIds);
+  const outcomes = safeParse<string[]>(market.outcomes);
+  const prices = safeParse<string[]>(market.outcomePrices);
+  const tokenIds = safeParse<string[]>(market.clobTokenIds);
   if (!outcomes || !prices || !tokenIds || outcomes.length !== 2 || prices.length !== 2) return null;
 
   const yesPrice = parseFloat(prices[0]);
@@ -217,48 +220,50 @@ function evaluateMarket(m: MarketRaw): Opportunity | null {
   if (netEdgeBps < MIN_NET_EDGE_BPS) return null;
 
   return {
-    question: m.question,
-    conditionId: m.conditionId,
+    question: market.question,
+    conditionId: market.conditionId,
     tokenId,
     side,
     price,
     netEdgeBps,
-    endDate: m.endDate.slice(0, 10),
+    endDate: market.endDate.slice(0, 10),
     daysToEnd,
-    vol1wk,
+    vol1wk: weeklyVolume,
   };
 }
 
 async function findOpportunities(): Promise<Opportunity[]> {
   const events = await fetchActiveEvents();
-  const opps: Opportunity[] = [];
-  for (const ev of events) {
-    if (!ev.markets) continue;
-    for (const m of ev.markets) {
-      const op = evaluateMarket(m);
-      if (op) opps.push(op);
+  const opportunities: Opportunity[] = [];
+  for (const event of events) {
+    if (!event.markets) continue;
+    for (const market of event.markets) {
+      const opportunity = evaluateMarket(market);
+      if (opportunity) opportunities.push(opportunity);
     }
   }
-  // Rank by edge-per-time
-  opps.sort((a, b) => (b.netEdgeBps / Math.sqrt(b.daysToEnd)) - (a.netEdgeBps / Math.sqrt(a.daysToEnd)));
-  return opps;
+  // Rank by edge-per-time (more net edge per day of capital lockup is better)
+  opportunities.sort((a, b) =>
+    (b.netEdgeBps / Math.sqrt(b.daysToEnd)) - (a.netEdgeBps / Math.sqrt(a.daysToEnd))
+  );
+  return opportunities;
 }
 
 // ============ Settlement ============
 async function settleResolved(): Promise<void> {
-  const positions = await getOpenPositions();
-  if (positions.length === 0) return;
+  const openPositions = await getOpenPositions();
+  if (openPositions.length === 0) return;
 
-  await log("settle.start", `Checking ${positions.length} open positions for resolution`);
+  await log("settle.start", `Checking ${openPositions.length} open positions for resolution`);
 
-  for (const p of positions) {
+  for (const position of openPositions) {
     try {
-      const m = await fetchMarketByCondition(p.conditionId);
-      if (!m) continue;
+      const market = await fetchMarketByCondition(position.conditionId);
+      if (!market) continue;
 
       // Resolution detection: market closed + outcomePrices are 1/0 or 0/1
-      if (!m.closed) continue;
-      const prices = safeParse<string[]>(m.outcomePrices);
+      if (!market.closed) continue;
+      const prices = safeParse<string[]>(market.outcomePrices);
       if (!prices || prices.length !== 2) continue;
       const yesPrice = parseFloat(prices[0]);
       const noPrice = parseFloat(prices[1]);
@@ -267,12 +272,12 @@ async function settleResolved(): Promise<void> {
       if (!yesWon && !noWon) continue; // ambiguous / not yet settled
 
       const outcome: "YES" | "NO" = yesWon ? "YES" : "NO";
-      const payout = p.side === outcome ? p.shares : 0;
-      const pnl = payout - p.costBasis - p.fee;
+      const payout = position.side === outcome ? position.shares : 0;
+      const pnl = payout - position.costBasis - position.fee;
       const won = pnl > 0;
 
-      const closed: ClosedTrade = {
-        ...p,
+      const closedTrade: ClosedTrade = {
+        ...position,
         closedAt: new Date().toISOString(),
         outcome,
         payout,
@@ -280,130 +285,148 @@ async function settleResolved(): Promise<void> {
         won,
       };
 
-      const closedKey: Deno.KvKey = ["closed", Date.now(), p.conditionId];
+      const closedTradeKey: Deno.KvKey = ["closed", Date.now(), position.conditionId];
       await kv.atomic()
-        .delete(["positions", p.conditionId])
-        .set(closedKey, closed)
+        .delete(["positions", position.conditionId])
+        .set(closedTradeKey, closedTrade)
         .commit();
 
-      await adjustBalance(payout, `SETTLE ${p.side} "${p.question.slice(0, 50)}" → ${outcome} | ${won ? "WIN" : "LOSS"} pnl=$${pnl.toFixed(2)}`);
+      await adjustBalance(
+        payout,
+        `SETTLE ${position.side} "${position.question.slice(0, 50)}" → ${outcome} | ${won ? "WIN" : "LOSS"} pnl=$${pnl.toFixed(2)}`,
+      );
 
-      const [trades, wins, losses, totalPnl] = await Promise.all([
+      const [totalTradesEntry, winsEntry, lossesEntry, totalPnlEntry] = await Promise.all([
         kv.get<number>(["stats", "totalTrades"]),
         kv.get<number>(["stats", "wins"]),
         kv.get<number>(["stats", "losses"]),
         kv.get<number>(["stats", "totalPnl"]),
       ]);
       await kv.atomic()
-        .set(["stats", "totalTrades"], (trades.value ?? 0) + 1)
-        .set(["stats", "wins"], (wins.value ?? 0) + (won ? 1 : 0))
-        .set(["stats", "losses"], (losses.value ?? 0) + (won ? 0 : 1))
-        .set(["stats", "totalPnl"], (totalPnl.value ?? 0) + pnl)
+        .set(["stats", "totalTrades"], (totalTradesEntry.value ?? 0) + 1)
+        .set(["stats", "wins"], (winsEntry.value ?? 0) + (won ? 1 : 0))
+        .set(["stats", "losses"], (lossesEntry.value ?? 0) + (won ? 0 : 1))
+        .set(["stats", "totalPnl"], (totalPnlEntry.value ?? 0) + pnl)
         .commit();
-    } catch (e) {
-      await log("settle.error", `Failed to settle ${p.conditionId}: ${e instanceof Error ? e.message : String(e)}`);
+    } catch (error) {
+      await log(
+        "settle.error",
+        `Failed to settle ${position.conditionId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 }
 
 // ============ Open new positions ============
 async function openNewPositions(): Promise<void> {
-  let balance = await getNum(["account", "balance"], STARTING_BANKROLL);
-  const open = await getOpenPositions();
-  const deployed = open.reduce((s, p) => s + p.costBasis + p.fee, 0);
-  const equity = balance + deployed;
-  const deploymentRoom = equity * MAX_DEPLOYED_PCT - deployed;
+  let cashBalance = await getNumberFromKv(["account", "balance"], STARTING_BANKROLL);
+  const openPositions = await getOpenPositions();
+  const deployedCapital = openPositions.reduce(
+    (sum, position) => sum + position.costBasis + position.fee,
+    0,
+  );
+  const totalEquity = cashBalance + deployedCapital;
+  const deploymentRoom = totalEquity * MAX_DEPLOYED_PCT - deployedCapital;
 
   if (deploymentRoom < MIN_TRADE) {
-    await log("open.skip", `Deployment cap reached: deployed=$${deployed.toFixed(2)} of $${(equity * MAX_DEPLOYED_PCT).toFixed(2)} cap`);
+    await log(
+      "open.skip",
+      `Deployment cap reached: deployed=$${deployedCapital.toFixed(2)} of $${(totalEquity * MAX_DEPLOYED_PCT).toFixed(2)} cap`,
+    );
     return;
   }
-  if (balance < MIN_TRADE) {
-    await log("open.skip", `Cash balance $${balance.toFixed(2)} < min trade $${MIN_TRADE}`);
+  if (cashBalance < MIN_TRADE) {
+    await log("open.skip", `Cash balance $${cashBalance.toFixed(2)} < min trade $${MIN_TRADE}`);
     return;
   }
 
-  const opps = await findOpportunities();
-  await log("scan", `Found ${opps.length} arb candidates`);
+  const opportunities = await findOpportunities();
+  await log("scan", `Found ${opportunities.length} arb candidates`);
 
-  const openConditionIds = new Set(open.map((p) => p.conditionId));
-  let opened = 0;
-  let roomLeft = deploymentRoom;
+  const conditionIdsAlreadyOpen = new Set(openPositions.map((position) => position.conditionId));
+  let openedCount = 0;
+  let remainingDeploymentRoom = deploymentRoom;
 
-  for (const o of opps) {
-    if (opened >= TOP_N_PER_RUN) break;
-    if (openConditionIds.has(o.conditionId)) continue;
-    if (balance < MIN_TRADE || roomLeft < MIN_TRADE) break;
+  for (const opportunity of opportunities) {
+    if (openedCount >= TOP_N_PER_RUN) break;
+    if (conditionIdsAlreadyOpen.has(opportunity.conditionId)) continue;
+    if (cashBalance < MIN_TRADE || remainingDeploymentRoom < MIN_TRADE) break;
 
-    const target = equity * POSITION_PCT;
-    const allocation = Math.max(MIN_TRADE, Math.min(target, balance, roomLeft));
+    const targetAllocation = totalEquity * POSITION_PCT;
+    const allocation = Math.max(
+      MIN_TRADE,
+      Math.min(targetAllocation, cashBalance, remainingDeploymentRoom),
+    );
     if (allocation < MIN_TRADE) continue;
 
     const fee = allocation * FEE_PCT;
     const costBasis = allocation - fee;
-    const shares = costBasis / o.price;
+    const shares = costBasis / opportunity.price;
 
-    const position: Position = {
-      conditionId: o.conditionId,
-      tokenId: o.tokenId,
-      question: o.question,
-      side: o.side,
+    const newPosition: Position = {
+      conditionId: opportunity.conditionId,
+      tokenId: opportunity.tokenId,
+      question: opportunity.question,
+      side: opportunity.side,
       shares,
-      entryPrice: o.price,
+      entryPrice: opportunity.price,
       costBasis,
       fee,
-      endDate: o.endDate,
+      endDate: opportunity.endDate,
       openedAt: new Date().toISOString(),
     };
 
-    await kv.set(["positions", o.conditionId], position);
-    balance = await adjustBalance(
+    await kv.set(["positions", opportunity.conditionId], newPosition);
+    cashBalance = await adjustBalance(
       -allocation,
-      `BUY ${o.side} ${shares.toFixed(2)}sh @ ${o.price.toFixed(3)} ($${allocation.toFixed(2)}) | "${o.question.slice(0, 50)}"`,
+      `BUY ${opportunity.side} ${shares.toFixed(2)}sh @ ${opportunity.price.toFixed(3)} ($${allocation.toFixed(2)}) | "${opportunity.question.slice(0, 50)}"`,
     );
-    roomLeft -= allocation;
-    opened++;
+    remainingDeploymentRoom -= allocation;
+    openedCount++;
   }
 
-  await log("open.done", `Opened ${opened} new positions this tick`);
+  await log("open.done", `Opened ${openedCount} new positions this tick`);
 }
 
 // ============ Cron tick ============
-async function tick(): Promise<void> {
+async function runCronTick(): Promise<void> {
   try {
     await ensureInitialized();
     await log("tick", `Cron fired`);
     await settleResolved();
     await openNewPositions();
-  } catch (e) {
-    await log("tick.error", `Tick failed: ${e instanceof Error ? e.message : String(e)}`);
+  } catch (error) {
+    await log("tick.error", `Tick failed: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-Deno.cron("polymarket-arb-paper", CRON_SCHEDULE, tick);
+Deno.cron("polymarket-arb-paper", CRON_SCHEDULE, runCronTick);
 
 // ============ HTTP dashboard ============
-Deno.serve(async (req: Request) => {
-  const url = new URL(req.url);
+Deno.serve(async (request: Request) => {
+  const url = new URL(request.url);
 
-  if (url.pathname === "/" && req.method === "GET") {
+  if (url.pathname === "/" && request.method === "GET") {
     await ensureInitialized();
-    const balance = await getNum(["account", "balance"], STARTING_BANKROLL);
-    const starting = await getNum(["account", "starting"], STARTING_BANKROLL);
+    const cashBalance = await getNumberFromKv(["account", "balance"], STARTING_BANKROLL);
+    const startingBalance = await getNumberFromKv(["account", "starting"], STARTING_BANKROLL);
     const positions = await getOpenPositions();
-    const deployed = positions.reduce((s, p) => s + p.costBasis + p.fee, 0);
-    const equity = balance + deployed;
+    const deployedCapital = positions.reduce(
+      (sum, position) => sum + position.costBasis + position.fee,
+      0,
+    );
+    const totalEquity = cashBalance + deployedCapital;
     const stats = await getStats();
     const winRate = stats.totalTrades > 0 ? (stats.wins / stats.totalTrades) * 100 : 0;
 
-    return json({
+    return jsonResponse({
       account: {
-        starting,
-        cashBalance: round(balance),
-        deployedCapital: round(deployed),
-        totalEquity: round(equity),
-        returnDollars: round(equity - starting),
-        returnPct: round(((equity - starting) / starting) * 100, 2),
+        starting: startingBalance,
+        cashBalance: round(cashBalance),
+        deployedCapital: round(deployedCapital),
+        totalEquity: round(totalEquity),
+        returnDollars: round(totalEquity - startingBalance),
+        returnPct: round(((totalEquity - startingBalance) / startingBalance) * 100, 2),
       },
       stats: {
         totalTrades: stats.totalTrades,
@@ -421,52 +444,55 @@ Deno.serve(async (req: Request) => {
         minPrice: MIN_PRICE,
         cronSchedule: CRON_SCHEDULE,
       },
-      openPositions: positions.map((p) => ({
-        ...p,
+      openPositions: positions.map((position) => ({
+        ...position,
         currentMtmIgnored: true,
       })),
     });
   }
 
-  if (url.pathname === "/closed" && req.method === "GET") {
-    const trades: ClosedTrade[] = [];
-    for await (const entry of kv.list<ClosedTrade>({ prefix: ["closed"] }, { reverse: true, limit: 200 })) {
-      trades.push(entry.value);
+  if (url.pathname === "/closed" && request.method === "GET") {
+    const closedTrades: ClosedTrade[] = [];
+    for await (
+      const entry of kv.list<ClosedTrade>({ prefix: ["closed"] }, { reverse: true, limit: 200 })
+    ) {
+      closedTrades.push(entry.value);
     }
-    return json(trades);
+    return jsonResponse(closedTrades);
   }
 
-  if (url.pathname === "/log" && req.method === "GET") {
-    const logs: unknown[] = [];
+  if (url.pathname === "/log" && request.method === "GET") {
+    const logEntries: unknown[] = [];
     for await (const entry of kv.list({ prefix: ["log"] }, { reverse: true, limit: 200 })) {
-      logs.push(entry.value);
+      logEntries.push(entry.value);
     }
-    return json(logs);
+    return jsonResponse(logEntries);
   }
 
-  if (url.pathname === "/trigger" && req.method === "POST") {
-    await tick();
+  if (url.pathname === "/trigger" && request.method === "POST") {
+    await runCronTick();
     return new Response("Tick triggered\n");
   }
 
-  if (url.pathname === "/reset" && req.method === "POST") {
-    let n = 0;
+  if (url.pathname === "/reset" && request.method === "POST") {
+    let keysDeleted = 0;
     for await (const entry of kv.list({ prefix: [] })) {
       await kv.delete(entry.key);
-      n++;
+      keysDeleted++;
     }
-    return new Response(`Reset: deleted ${n} keys\n`);
+    return new Response(`Reset: deleted ${keysDeleted} keys\n`);
   }
 
   return new Response("Not found\n", { status: 404 });
 });
 
-function json(body: unknown): Response {
+function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body, null, 2), {
     headers: { "content-type": "application/json" },
   });
 }
-function round(n: number, decimals = 2): number {
-  const f = 10 ** decimals;
-  return Math.round(n * f) / f;
+
+function round(value: number, decimals = 2): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
 }
