@@ -1,0 +1,9 @@
+{
+  "tasks": {
+    "paper": "deno run --unstable-cron --unstable-kv --allow-net arb_paper.ts",
+    "screen": "deno run --allow-net screen_traders.ts",
+    "arb": "deno run --allow-net find_arb.ts",
+    "analyze": "deno run --allow-net analyze_user.ts",
+    "leaderboard": "deno run --allow-net polymarket_leaderboard.ts"
+  }
+}
